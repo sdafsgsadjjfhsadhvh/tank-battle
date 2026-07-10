@@ -1,0 +1,194 @@
+﻿<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>坦克大战</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#1a1a2e;display:flex;justify-content:center;align-items:center;min-height:100vh;font-family:"Courier New",monospace;overflow:hidden;user-select:none}
+.game-wrapper{position:relative;border:4px solid #4a4a6a;border-radius:4px;box-shadow:0 0 40px rgba(100,100,200,.3),inset 0 0 20px rgba(0,0,0,.5)}
+canvas{display:block;background:#0f0f1a}
+.ui-overlay{position:absolute;top:12px;left:16px;right:16px;display:flex;justify-content:space-between;pointer-events:none;color:#c0c0e0;font-size:16px;text-shadow:0 0 8px rgba(100,100,255,.5)}
+.ui-overlay span{display:flex;align-items:center;gap:6px}
+.ui-overlay .label{color:#8888aa;font-size:12px;text-transform:uppercase;letter-spacing:2px}
+.ui-overlay .value{color:#e0e0ff;font-size:20px;font-weight:bold}
+</style>
+</head>
+<body>
+<div class="game-wrapper" id="wrapper">
+<div class="ui-overlay"><span><span class="label">SCORE</span><span class="value" id="sd">0</span></span><span><span class="label">LIVES</span><span class="value" id="ld">3</span></span><span><span class="label">LEVEL</span><span class="value" id="lvd">1</span></span></div>
+<canvas id="gc"></canvas>
+</div>
+<script>
+(function(){
+const C=document.getElementById("gc"),X=C.getContext("2d"),T=40,CO=20,RO=16,W=CO*T,H=RO*T;
+C.width=W;C.height=H;document.getElementById("wrapper").style.width=W+"px";
+const TS=32,PS=2.5,BS=5,ES=1.5,ESC=60,PSC=20,IF=90,RI=120;
+const DIR={UP:0,RIGHT:1,DOWN:2,LEFT:3},DV=[{x:0,y:-1},{x:1,y:0},{x:0,y:1},{x:-1,y:0}];
+const EMPTY=0,BRICK=1,STEEL=2,WATER=3,BASE=4;
+let grid=[],player=null,enemies=[],bullets=[],particles=[],effects=[];
+let score=0,lives=3,level=1,gameOver=!1,gamePaused=!1;
+let enemiesRemaining=0,totalEnemiesSpawned=0,maxEnemiesOnScreen=4,spawnTimer=0,spawnDelay=120,baseAlive=!0;
+const keys={};
+
+function buildLevel(lv){
+  const m=Array.from({length:RO},()=>Array(CO).fill(EMPTY));
+  for(let x=0;x<CO;x++){m[0][x]=STEEL;m[RO-1][x]=STEEL}
+  for(let y=0;y<RO;y++){m[y][0]=STEEL;m[y][CO-1]=STEEL}
+  m[RO-2][Math.floor(CO/2)-1]=BASE;m[RO-2][Math.floor(CO/2)]=BASE;
+  m[RO-1][Math.floor(CO/2)-1]=BRICK;m[RO-1][Math.floor(CO/2)]=BRICK;
+  m[RO-3][Math.floor(CO/2)-2]=BRICK;m[RO-3][Math.floor(CO/2)+1]=BRICK;
+  const pats=[
+    [[3,3],[3,7],[3,11],[3,13],[3,16],[5,3],[5,5],[5,7],[5,9],[5,11],[5,13],[5,16],[7,1],[7,3],[7,5],[7,7],[7,9],[7,11],[7,13],[7,15],[7,17],[7,18],[9,3],[9,5],[9,9],[9,11],[9,15],[9,16],[11,1],[11,3],[11,5],[11,7],[11,9],[11,11],[11,13],[11,15],[11,18]],
+    [[2,4],[2,8],[2,12],[2,15],[4,2],[4,6],[4,10],[4,14],[4,17],[6,4],[6,8],[6,12],[6,15],[8,2],[8,6],[8,10],[8,14],[8,17],[10,4],[10,8],[10,12],[10,15],[12,1],[12,3],[12,5],[12,7],[12,9],[12,11],[12,13],[12,15],[12,17]]
+  ];
+  for(const[y,x]of pats[(lv-1)%pats.length]){if(m[y]&&m[y][x]===EMPTY)m[y][x]=(x+y)%4===0?STEEL:BRICK}
+  if(lv>=2){for(const[y,x]of[[4,9],[6,3],[8,15],[10,5],[10,13]]){if(m[y]&&m[y][x]===EMPTY)m[y][x]=WATER}}
+  return m
+}
+
+function createTank(cx,cy,dir,isP){return{x:cx*T+T/2,y:cy*T+T/2,dir:dir,speed:isP?PS:ES,isPlayer:isP,shootCooldown:0,invincible:isP?RI:0,alive:!0,moveTimer:0,moveDir:dir,aiChangeTimer:Math.floor(Math.random()*60)+30,color:isP?"#4ade80":"#f87171",secondary:isP?"#22c55e":"#dc2626"}}
+function createBullet(x,y,dir,isP){const v=DV[dir];return{x:x+v.x*(TS/2+4),y:y+v.y*(TS/2+4),dir:dir,speed:BS,isPlayer:isP,alive:!0}}
+function createParticle(x,y,cl){return{x,y,vx:(Math.random()-.5)*4,vy:(Math.random()-.5)*4,life:20+Math.random()*15,maxLife:35,color:cl,size:2+Math.random()*3}}
+function createExplosion(x,y){for(let i=0;i<16;i++)particles.push(createParticle(x,y,"#fbbf24"));for(let i=0;i<8;i++)particles.push(createParticle(x,y,"#f97316"));effects.push({x,y,radius:4,maxRadius:28,life:20,maxLife:20,color:"#fbbf24"})}
+
+function tileAt(px,py){const tx=Math.floor(px/T),ty=Math.floor(py/T);if(tx<0||tx>=CO||ty<0||ty>=RO)return STEEL;return grid[ty][tx]}
+function boxCollidesTiles(x,y,w,h,iw){const cs=[{x:x-w/2,y:y-h/2},{x:x+w/2,y:y-h/2},{x:x-w/2,y:y+h/2},{x:x+w/2,y:y+h/2}];for(const c of cs){const t=tileAt(c.x,c.y);if(t===STEEL||t===BRICK)return!0;if(!iw&&t===WATER)return!0}return!1}
+function tankCollides(t1,t2){const dx=t1.x-t2.x,dy=t1.y-t2.y;return Math.sqrt(dx*dx+dy*dy)<TS-4}
+function bulletHitsTank(b,t){const dx=b.x-t.x,dy=b.y-t.y;return Math.sqrt(dx*dx+dy*dy)<TS/2+3}
+function bulletHitsTile(b){const tx=Math.floor(b.x/T),ty=Math.floor(b.y/T);if(tx<0||tx>=CO||ty<0||ty>=RO)return!0;const t=grid[ty][tx];return t===STEEL||t===BRICK}
+
+function moveTank(tank){
+  if(!tank.alive||tank.speed===0)return!1;
+  const v=DV[tank.dir],nx=tank.x+v.x*tank.speed,ny=tank.y+v.y*tank.speed;
+  const cx=Math.max(TS/2,Math.min(W-TS/2,nx)),cy=Math.max(TS/2,Math.min(H-TS/2,ny));
+  if(!boxCollidesTiles(cx,cy,TS-2,TS-2,!1)){
+    const others=tank.isPlayer?enemies:[player,...enemies.filter(e=>e!==tank&&e.alive)];
+    let blocked=!1;
+    for(const o of others){if(!o||!o.alive)continue;const ox=tank.x,oy=tank.y;tank.x=cx;tank.y=cy;if(tankCollides(tank,o))blocked=!0;tank.x=ox;tank.y=oy;if(blocked)break}
+    if(!blocked){tank.x=cx;tank.y=cy;return!0}
+  }
+  return!1
+}
+
+function updateEnemyAI(e){
+  if(!e.alive)return;e.aiChangeTimer--;e.moveTimer--;
+  if(e.shootCooldown<=0&&player&&player.alive){const dx=player.x-e.x,dy=player.y-e.y,adx=Math.abs(dx),ady=Math.abs(dy);let shoot=!1;if(adx<T*1.5&&ady<TS/2){shoot=!0;e.dir=dx>0?DIR.RIGHT:DIR.LEFT}else if(ady<T*1.5&&adx<TS/2){shoot=!0;e.dir=dy>0?DIR.DOWN:DIR.UP}if(shoot&&Math.random()<.4){bullets.push(createBullet(e.x,e.y,e.dir,!1));e.shootCooldown=ESC;return}}
+  if(e.aiChangeTimer<=0){if(player&&player.alive&&Math.random()<.4){const dx=player.x-e.x,dy=player.y-e.y;e.dir=Math.abs(dx)>Math.abs(dy)?(dx>0?DIR.RIGHT:DIR.LEFT):(dy>0?DIR.DOWN:DIR.UP)}else e.dir=[DIR.UP,DIR.RIGHT,DIR.DOWN,DIR.LEFT][Math.floor(Math.random()*4)];e.aiChangeTimer=Math.floor(Math.random()*80)+40}
+  moveTank(e);
+  if(e.shootCooldown<=0&&Math.random()<.03){bullets.push(createBullet(e.x,e.y,e.dir,!1));e.shootCooldown=ESC}
+}
+
+function spawnEnemy(){
+  const sp=[[1,1,DIR.DOWN],[CO-2,1,DIR.DOWN],[1,RO-2,DIR.UP]][Math.floor(Math.random()*3)];
+  const sx=sp[0]*T+T/2,sy=sp[1]*T+T/2;
+  for(const e of enemies){if(e.alive&&Math.abs(e.x-sx)<T&&Math.abs(e.y-sy)<T)return}
+  if(player&&player.alive&&Math.abs(player.x-sx)<T&&Math.abs(player.y-sy)<T)return;
+  const e=createTank(sp[0],sp[1],sp[2],!1);
+  const cl=[["#f87171","#dc2626"],["#fb923c","#ea580c"],["#a78bfa","#7c3aed"],["#f472b6","#db2777"]];
+  const ci=(level-1)%cl.length;e.color=cl[ci][0];e.secondary=cl[ci][1];
+  enemies.push(e);enemiesRemaining--;totalEnemiesSpawned++
+}
+
+function startLevel(){
+  grid=buildLevel(level);player=createTank(Math.floor(CO/2)-1,RO-2,DIR.UP,!0);
+  enemies=[];bullets=[];particles=[];effects=[];gameOver=!1;gamePaused=!1;baseAlive=!0;
+  enemiesRemaining=4+level*2;totalEnemiesSpawned=0;maxEnemiesOnScreen=Math.min(3+level,6);
+  spawnTimer=0;spawnDelay=Math.max(40,120-level*10);
+  for(let i=0;i<Math.min(2,enemiesRemaining);i++)spawnEnemy()
+}
+
+function destroyTile(tx,ty){
+  if(tx<0||tx>=CO||ty<0||ty>=RO)return;
+  if(grid[ty][tx]===BRICK){grid[ty][tx]=EMPTY;const px=tx*T+T/2,py=ty*T+T/2;for(let i=0;i<6;i++)particles.push(createParticle(px,py,"#d4a574"))}
+  else if(grid[ty][tx]===BASE){grid[ty][tx]=EMPTY;baseAlive=!1;createExplosion(tx*T+T/2,ty*T+T/2)}
+}
+
+function playerHit(){if(player.invincible>0)return;createExplosion(player.x,player.y);lives--;updateUI();if(lives<=0){gameOver=!0;player.alive=!1}else player=createTank(Math.floor(CO/2)-1,RO-2,DIR.UP,!0)}
+function enemyHit(e){createExplosion(e.x,e.y);e.alive=!1;score+=100;updateUI()}
+function checkLevelComplete(){if(enemiesRemaining<=0&&enemies.filter(e=>e.alive).length===0){level++;score+=500;updateUI();gamePaused=!0;setTimeout(()=>{startLevel();updateUI()},1500)}}
+function updateUI(){document.getElementById("sd").textContent=score;document.getElementById("ld").textContent=lives;document.getElementById("lvd").textContent=level}
+function restartGame(){score=0;lives=3;level=1;startLevel();updateUI()}
+
+function update(){
+  if(gameOver||gamePaused)return;
+  if(player&&player.alive){
+    if(keys["ArrowUp"]||keys["KeyW"]){player.dir=DIR.UP;moveTank(player)}
+    else if(keys["ArrowDown"]||keys["KeyS"]){player.dir=DIR.DOWN;moveTank(player)}
+    else if(keys["ArrowLeft"]||keys["KeyA"]){player.dir=DIR.LEFT;moveTank(player)}
+    else if(keys["ArrowRight"]||keys["KeyD"]){player.dir=DIR.RIGHT;moveTank(player)}
+    if(player.shootCooldown>0)player.shootCooldown--;if(player.invincible>0)player.invincible--;
+    if((keys["Space"]||keys["KeyJ"])&&player.shootCooldown<=0){bullets.push(createBullet(player.x,player.y,player.dir,!0));player.shootCooldown=PSC}
+  }
+  for(const e of enemies){if(e.alive){if(e.shootCooldown>0)e.shootCooldown--;if(e.invincible>0)e.invincible--;updateEnemyAI(e)}}
+  spawnTimer++;if(spawnTimer>=spawnDelay&&enemiesRemaining>0&&enemies.filter(e=>e.alive).length<maxEnemiesOnScreen){spawnEnemy();spawnTimer=0}
+  for(const b of bullets){
+    if(!b.alive)continue;const v=DV[b.dir];b.x+=v.x*b.speed;b.y+=v.y*b.speed;
+    if(b.x<0||b.x>W||b.y<0||b.y>H){b.alive=!1;continue}
+    if(bulletHitsTile(b)){destroyTile(Math.floor(b.x/T),Math.floor(b.y/T));b.alive=!1;continue}
+    if(!b.isPlayer&&player&&player.alive&&bulletHitsTank(b,player)){b.alive=!1;playerHit()}
+    if(b.isPlayer){for(const e of enemies){if(!e.alive)continue;if(bulletHitsTank(b,e)){b.alive=!1;enemyHit(e);break}}}
+    for(const o of bullets){if(o===b||!o.alive||!b.alive||o.isPlayer===b.isPlayer)continue;const dx=b.x-o.x,dy=b.y-o.y;if(Math.sqrt(dx*dx+dy*dy)<6){b.alive=!1;o.alive=!1;effects.push({x:(b.x+o.x)/2,y:(b.y+o.y)/2,radius:2,maxRadius:10,life:10,maxLife:10,color:"#fff"})}}
+  }
+  bullets=bullets.filter(b=>b.alive);
+  for(let i=enemies.length-1;i>=0;i--){if(!enemies[i].alive)enemies.splice(i,1)}
+  for(const p of particles)p.life--;particles=particles.filter(p=>p.life>0);
+  for(const e of effects){e.life--;e.radius=e.maxRadius*(1-e.life/e.maxLife)}effects=effects.filter(e=>e.life>0);
+  checkLevelComplete();
+  if(!baseAlive&&!gameOver){gameOver=!0;lives=0;updateUI()}
+}
+
+function drawTank(tank){
+  if(!tank.alive)return;X.save();X.translate(tank.x,tank.y);X.rotate(tank.dir*Math.PI/2);
+  if(tank.invincible>0&&Math.floor(tank.invincible/5)%2===0)X.globalAlpha=.5;
+  const s=TS/2;
+  X.fillStyle="#1e1e2e";X.fillRect(-s-1,-s,6,s*2);X.fillRect(s-5,-s,6,s*2);
+  X.fillStyle="#2a2a3e";for(let i=-s+4;i<s;i+=6){X.fillRect(-s,i,5,3);X.fillRect(s-5,i,5,3)}
+  X.fillStyle=tank.color;X.fillRect(-s+6,-s+4,s*2-12,s*2-8);
+  X.fillStyle=tank.secondary;X.fillRect(-s+6,-s+4,s*2-12,5);
+  X.fillStyle=tank.color;X.beginPath();X.arc(0,0,s-10,0,Math.PI*2);X.fill();
+  X.fillStyle=tank.secondary;X.beginPath();X.arc(0,0,s-12,0,Math.PI*2);X.fill();
+  X.fillStyle="#e0e0e0";X.fillRect(-3,-s,6,s-6);X.fillStyle="#fff";X.fillRect(-1,-s+2,2,s-10);
+  X.restore()
+}
+
+function drawBullet(b){X.fillStyle=b.isPlayer?"#fbbf24":"#f87171";X.shadowColor=b.isPlayer?"#fbbf24":"#f87171";X.shadowBlur=6;X.beginPath();X.arc(b.x,b.y,3.5,0,Math.PI*2);X.fill();X.shadowBlur=0}
+
+function drawGrid(){
+  for(let y=0;y<RO;y++)for(let x=0;x<CO;x++){const t=grid[y][x],px=x*T,py=y*T;
+    if(t===BRICK){X.fillStyle="#b45309";X.fillRect(px,py,T,T);X.fillStyle="#d97706";X.fillRect(px+1,py+1,T-2,T-2);X.fillStyle="#92400e";X.fillRect(px+T/2-1,py,2,T);X.fillRect(px,py+T/2-1,T,2);X.fillRect(px+T/4,py+T/4,T/2,T/2);X.fillStyle="#b45309";X.fillRect(px+T/4+1,py+T/4+1,T/2-2,T/2-2)}
+    else if(t===STEEL){X.fillStyle="#6b7280";X.fillRect(px,py,T,T);X.fillStyle="#9ca3af";X.fillRect(px+2,py+2,T-4,T-4);X.fillStyle="#d1d5db";X.fillRect(px+4,py+4,T-8,T-8);X.fillStyle="#4b5563";X.fillRect(px+T/2-3,py+T/2-3,6,6)}
+    else if(t===WATER){X.fillStyle="#1d4ed8";X.fillRect(px,py,T,T);X.fillStyle="#3b82f6";for(let wy=2;wy<T;wy+=8)X.fillRect(px+2,py+wy,T-4,4);X.fillStyle="#60a5fa";X.fillRect(px+4,py+6,T-8,4);X.fillRect(px+4,py+22,T-8,4)}
+    else if(t===BASE){X.fillStyle="#1f2937";X.fillRect(px,py,T,T);X.fillStyle="#fbbf24";X.beginPath();X.moveTo(px+8,py+8);X.lineTo(px+32,py+8);X.lineTo(px+32,py+24);X.lineTo(px+20,py+32);X.lineTo(px+8,py+24);X.closePath();X.fill();X.fillStyle="#f59e0b";X.beginPath();X.moveTo(px+12,py+12);X.lineTo(px+28,py+12);X.lineTo(px+28,py+22);X.lineTo(px+20,py+28);X.lineTo(px+12,py+22);X.closePath();X.fill();X.fillStyle="#ef4444";X.fillRect(px+18,py+10,4,16)}
+  }
+}
+
+function drawParticles(){for(const p of particles){const a=p.life/p.maxLife;X.fillStyle=p.color;X.globalAlpha=a;X.fillRect(p.x-p.size/2,p.y-p.size/2,p.size,p.size)}X.globalAlpha=1}
+function drawEffects(){for(const e of effects){const a=e.life/e.maxLife;X.strokeStyle=e.color;X.globalAlpha=a;X.lineWidth=2;X.beginPath();X.arc(e.x,e.y,e.radius,0,Math.PI*2);X.stroke();X.fillStyle=e.color;X.globalAlpha=a*.3;X.fill()}X.globalAlpha=1}
+function drawGameOver(){X.fillStyle="rgba(0,0,0,.7)";X.fillRect(0,0,W,H);X.fillStyle="#ef4444";X.font='bold 48px "Courier New",monospace';X.textAlign="center";X.fillText("GAME OVER",W/2,H/2-20);X.fillStyle="#e0e0ff";X.font='20px "Courier New",monospace';X.fillText("SCORE: "+score,W/2,H/2+30);X.fillText("Press R to Restart",W/2,H/2+60);X.textAlign="start"}
+function drawLevelTransition(){if(gamePaused&&!gameOver){X.fillStyle="rgba(0,0,0,.6)";X.fillRect(0,0,W,H);X.fillStyle="#4ade80";X.font='bold 36px "Courier New",monospace';X.textAlign="center";X.fillText("LEVEL "+level,W/2,H/2);X.textAlign="start"}}
+
+function render(){
+  X.clearRect(0,0,W,H);X.fillStyle="#0f0f1a";X.fillRect(0,0,W,H);
+  X.strokeStyle="rgba(255,255,255,.02)";X.lineWidth=1;
+  for(let x=0;x<W;x+=T){X.beginPath();X.moveTo(x,0);X.lineTo(x,H);X.stroke()}
+  for(let y=0;y<H;y+=T){X.beginPath();X.moveTo(0,y);X.lineTo(W,y);X.stroke()}
+  drawGrid();drawEffects();
+  for(const b of bullets)drawBullet(b);
+  for(const e of enemies)drawTank(e);
+  if(player&&player.alive)drawTank(player);
+  drawParticles();drawLevelTransition();
+  if(gameOver)drawGameOver()
+}
+
+function gameLoop(){update();render();requestAnimationFrame(gameLoop)}
+
+window.addEventListener("keydown",e=>{keys[e.code]=!0;if(e.code==="KeyR"&&gameOver)restartGame();e.preventDefault()});
+window.addEventListener("keyup",e=>{keys[e.code]=!1;e.preventDefault()});
+
+startLevel();updateUI();gameLoop()
+})();
+</script>
+</body>
+</html>
